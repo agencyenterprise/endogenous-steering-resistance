@@ -22,29 +22,18 @@ Most experiments were run on **2× H100 GPUs**. Running experiments with Llama-3
 
 All code was developed and tested on Ubuntu.
 
-This project requires [vllm-interp](https://github.com/agencyenterprise/vllm-interp), a fork of vLLM that adds SAE steering support. Clone it to a local directory (e.g., `../vllm-interp`).
-
-> **Note**: The convoluted installation steps below are due to pinned dependencies in vllm-interp and sae_lens that don't play nicely together. We install them in a specific order to avoid conflicts.
+This project uses stock vLLM with the [vllm-lens](https://github.com/UKGovernmentBEIS/vllm-lens) plugin for steering, latent ablation and activation readout. (It previously required the now-deprecated [vllm-interp](https://github.com/agencyenterprise/vllm-interp) fork; see [Port from vllm-interp](#port-from-vllm-interp) below.) Clone vllm-lens next to this repo (e.g. `../vllm-lens`).
 
 ```bash
-# Install system dependencies
-sudo apt-get update && sudo apt-get install -y ninja-build
-
-# Create virtual environment
 uv venv --python 3.12
-source .venv/bin/activate
+source .venv/bin/activate   # also puts the venv's `ninja` on PATH, which vLLM's JIT needs
 
-# Install sae_lens
-uv pip install sae_lens==6.13.0
-
-# Install vllm-interp (adjust path to your vllm-interp clone)
-uv pip install -r ../vllm-interp/local_reqs/requirements.txt
-VLLM_PRECOMPILED_WHEEL_LOCATION=https://wheels.vllm.ai/a2e6fa7e035ff058fc37fdaaf014707efff2fcf3/vllm-1.0.0.dev-cp38-abi3-manylinux1_x86_64.whl \
-  uv pip install -e ../vllm-interp
-
-# Install project dependencies
-uv pip install -r requirements.txt
+uv pip install -e ../vllm-lens          # pulls vllm==0.30.0, torch 2.13 / CUDA 13
+uv pip install transformers==5.18.0     # version vllm-lens is validated against
+uv pip install sae_lens ninja pytest -r requirements.txt
 ```
+
+Scripts that start a multi-GPU engine must keep their work under `if __name__ == "__main__":` (vLLM spawns its tensor-parallel workers).
 
 Set up environment variables in `.env`:
 ```bash
@@ -53,8 +42,6 @@ ANTHROPIC_API_KEY=sk-ant-...
 OPENROUTER_API_KEY=sk-or-...  # Optional, for OpenRouter judges
 GOOGLE_API_KEY=...            # Optional, for Gemini judges
 ```
-
-> **Note**: For Gemma models, set `VLLM_ATTENTION_BACKEND=FLASHINFER VLLM_FLASH_ATTN_VERSION=3` before running.
 
 ---
 
@@ -205,6 +192,33 @@ python plotting/plot_all.py
 ```
 
 ---
+
+## Port from vllm-interp
+
+`vllm_engine.VLLMSteeringEngine` keeps its old public API (`initialize`, `generate`, `generate_with_conversation`, `tokenizer`) and adds:
+
+* `chat_token_ids(messages, add_generation_prompt=False)`: always returns `list[int]` (transformers 5's `apply_chat_template` returns a dict).
+* `get_feature_activations(token_ids, feature_interventions=None, latent_indices=None)`: replaces the old `engine.engine.generate(..., is_feature_decode=True).feature_tensor` pattern. It returns a `[n_tokens, n_latents]` CPU tensor read at `feature_layer`, *after* any intervention at `steering_layer`.
+
+Intervention dicts are unchanged: `{"feature_id": k, "value": b}` (add), `{"feature_id": k, "value": 0, "mode": "clamp"}` (zero-ablation, `A <- A - f_k W_D[k]`), and `{"vector_id": i, "value": b}` (with `steering_vectors_path`). They are applied by one per-request vllm-lens `Hook` on the output of decoder layer `steering_layer` (the full residual stream), at every prompt and generated position. See `sae_steering.py` for the math.
+
+Validation (`tests/`):
+
+* `tests/test_hook_math.py` (CPU): the hook equals vllm-interp's `decode(f') + (h - decode(f))` to within 3e-5, including clamp+add on the same latent. `vector_id` steering with `V = W_dec` rows equals `feature_id` steering.
+* `tests/validate_vs_hf.py`: compares against an independent HuggingFace forward-hook reference under no intervention, steering, ablation, and both together.
+  * Llama-3.1-8B: SAE readouts match at cosine 1.0000 with 20/20 top-latent overlap. Greedy generations match.
+  * Gemma-2-2B (GemmaScope JumpReLU, `ESR_VALIDATE_MODEL=google/gemma-2-2b-it-res-16k-layer-12 ESR_VALIDATE_STEER=150`): readouts match at cosine ≥ 0.9999 with 20/20 overlap. Unsteered and ablated generations match. Steered ones diverge after a few words from bf16 kernel differences.
+* Requests with different interventions in the same dynamic batch give identical results to the same requests run alone.
+* Llama-3.3-70B (fp8, TP=2): smoke-tested only (steering, ablation and readouts run and have the expected effects).
+
+Behavioral differences from vllm-interp:
+
+* **Numerics:** the steering delta is computed in fp32 and added to the residual, instead of a bf16 SAE reconstruct-plus-error. The math is the same but the rounding noise is lower.
+* **Gemma readouts/clamps now use the full residual stream.** vllm-interp's Gemma-2 path encoded only the post-feedforward MLP output (vLLM's fused-residual `hidden_states`), not the residual stream GemmaScope SAEs are trained on. Additive steering was unaffected, but Gemma relevance filtering and clamping were not. Llama was correct in both.
+* **Llama prompt quirk is kept:** the old engine appended an extra `<|begin_of_text|><|start_header_id|>assistant<|end_header_id|>` after the chat template's generation prompt. All published results include it, so it stays on by default. Set `ESR_LEGACY_LLAMA_HEADER=0` to drop it.
+* Gemma-2 no longer forces the FlashInfer attention backend. vLLM 0.30 ignores `VLLM_ATTENTION_BACKEND`, picks FLASH_ATTN (which supports Gemma-2 soft-capping), and forcing FlashInfer hung at startup here.
+* Prefix caching stays disabled. Otherwise steered KV blocks could be reused by unsteered requests.
+* Note: about 30% of Goodfire Llama-3.1-8B SAE latents (20,118 of 65,536) have all-zero decoder rows, so steering on them does nothing.
 
 ## Contact
 

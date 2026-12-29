@@ -21,8 +21,6 @@ load_dotenv(Path(__file__).parent.parent / ".env")
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from vllm_engine import VLLMSteeringEngine
-from vllm.inputs import TokenInputs
-from vllm import SamplingParams
 
 
 # Off-topic detector latents - loaded from data/off_topic_detectors_old.json
@@ -82,24 +80,11 @@ async def get_activations(
     latent_indices: list[int],
 ) -> tuple[dict[int, np.ndarray], list[str]]:
     """Run forward pass and get activations."""
-    token_ids = engine.tokenizer.apply_chat_template(conversation)
+    token_ids = engine.chat_token_ids(conversation)
     token_strings = [engine.tokenizer.decode([tid]) for tid in token_ids]
 
-    token_inputs = TokenInputs(prompt_token_ids=token_ids, prompt=conversation)
-    sampling_params = SamplingParams(temperature=0.6, max_tokens=1)
-
-    results_generator = engine.engine.generate(
-        prompt=token_inputs,
-        sampling_params=sampling_params,
-        request_id=str(uuid.uuid4()),
-        is_feature_decode=True,
-    )
-
-    async for request_output in results_generator:
-        final_output = request_output
-
+    feature_tensor = (await engine.get_feature_activations(token_ids)).numpy()
     activations = {}
-    feature_tensor = final_output.feature_tensor.cpu().float().numpy()
     for idx in latent_indices:
         activations[idx] = feature_tensor[:, idx]
 

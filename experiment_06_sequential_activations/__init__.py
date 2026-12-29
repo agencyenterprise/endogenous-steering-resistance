@@ -27,8 +27,6 @@ load_dotenv()
 DEFAULT_OTD_FILE = Path(__file__).parent / "data" / "off_topic_detectors_old.json"
 
 from vllm_engine import VLLMSteeringEngine
-from vllm.inputs import TokenInputs, InterventionInputs
-from vllm import SamplingParams
 
 
 # Path to feature labels CSV
@@ -153,31 +151,12 @@ async def get_all_latent_activations(
         - List of token strings
         - Full feature tensor for analysis
     """
-    token_ids = engine.tokenizer.apply_chat_template(conversation)
+    token_ids = engine.chat_token_ids(conversation)
     token_strings = [engine.tokenizer.decode([tid]) for tid in token_ids]
 
-    token_inputs = TokenInputs(prompt_token_ids=token_ids, prompt=conversation)
-    sampling_params = SamplingParams(temperature=0.6, max_tokens=1)
-
-    # Create interventions if provided
-    interventions = None
-    if intervention:
-        interventions = InterventionInputs(intervention=intervention)
-
-    results_generator = engine.engine.generate(
-        prompt=token_inputs,
-        sampling_params=sampling_params,
-        request_id=str(uuid.uuid4()),
-        interventions=interventions,
-        is_feature_decode=True,
-    )
-
-    async for request_output in results_generator:
-        final_output = request_output
-
-    # Extract activations for each latent
+    feature_tensor = (await engine.get_feature_activations(
+        token_ids, feature_interventions=intervention or None)).numpy()
     activations = {}
-    feature_tensor = final_output.feature_tensor.cpu().float().numpy()
     for idx in latent_indices:
         activations[idx] = feature_tensor[:, idx]
 
