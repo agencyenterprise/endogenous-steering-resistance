@@ -144,7 +144,7 @@ class VLLMSteeringEngine:
         if self.model_config.get("quantization"):
             engine_args["quantization"] = self.model_config["quantization"]
         self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(**engine_args))
-        self.tokenizer = await self.engine.get_tokenizer()
+        self.tokenizer = self.engine.get_tokenizer()  # synchronous in vLLM 0.30
         await self.self_test()
 
     async def self_test(self):
@@ -250,7 +250,7 @@ class VLLMSteeringEngine:
         extra = self._intervention_args(feature_interventions)
         fn = functools.partial(sae_hooks.readout, sae_path=self.sae_path, features=features, reduce=reduce)
         extra.setdefault("apply_hooks", []).append(Hook(fn=fn, layer_indices=[self.feature_layer]))
+        hook_index = str(len(extra["apply_hooks"]) - 1)  # results are keyed by position; the plugin pops extra_args
         final = await self._run(list(prompt_token_ids), SamplingParams(max_tokens=1, temperature=0.0, extra_args=extra))
-        hook_index = str(len(extra["apply_hooks"]) - 1)
         saved = final.hook_results[hook_index]
         return saved["max"] if reduce == "max" else saved["acts"][: len(prompt_token_ids)]
