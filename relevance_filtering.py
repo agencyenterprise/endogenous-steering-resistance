@@ -10,8 +10,6 @@ from typing import List, Dict
 import torch
 from tqdm import tqdm
 
-from vllm import SamplingParams
-from vllm.inputs import TokenInputs
 
 
 async def get_feature_activations_for_prompt(
@@ -32,37 +30,10 @@ async def get_feature_activations_for_prompt(
 
     # Apply chat template and get token IDs
     # Use add_generation_prompt=False since we're just getting activations
-    prompt_token_ids = engine.tokenizer.apply_chat_template(conversation, add_generation_prompt=False)
+    prompt_token_ids = engine.tokenizer.apply_chat_template(conversation, add_generation_prompt=False, tokenize=True, return_dict=False)
 
-    # Create token inputs
-    token_inputs = TokenInputs(prompt_token_ids=prompt_token_ids, prompt=conversation)
-
-    # Set up sampling parameters - generate 1 token to get activations
-    # (vLLM may require at least 1 token generation)
-    sampling_params = SamplingParams(
-        max_tokens=1,
-        temperature=0.0,
-    )
-
-    # Get feature activations for the input prompt
-    request_id = str(uuid.uuid4())
-    results_generator = engine.engine.generate(
-        prompt=token_inputs,
-        sampling_params=sampling_params,
-        request_id=request_id,
-        interventions=None,
-        is_feature_decode=True,  # This enables feature tensor collection
-    )
-
-    # Wait for final output
-    final_output = None
-    async for request_output in results_generator:
-        final_output = request_output
-
-    if hasattr(final_output, "feature_tensor") and final_output.feature_tensor is not None:
-        return final_output.feature_tensor
-    else:
-        raise RuntimeError(f"No feature tensor found for prompt: {prompt[:50]}...")
+    # vllm-lens backend: teacher-forced SAE readout at the feature layer
+    return await engine.feature_activations(prompt_token_ids)
 
 
 def get_feature_relevance_scores(

@@ -96,48 +96,10 @@ async def get_sae_activations_all_positions(
         {"role": "assistant", "content": existing_response},
     ]
 
-    # We need to extract activations during generation
-    # For simplicity, we'll use the engine's generate method with is_feature_decode=True
-    # to get access to the feature activations
-
-    # Apply chat template and get token IDs
-    prompt_token_ids = engine.tokenizer.apply_chat_template(convo)
-
-    from vllm.inputs import TokenInputs
-    from vllm import SamplingParams
-    import uuid
-
-    token_inputs = TokenInputs(prompt_token_ids=prompt_token_ids, prompt=convo)
-
-    sampling_params = SamplingParams(
-        temperature=0.6,
-        max_tokens=1,  # Only generate 1 token
-        repetition_penalty=1.0,
-    )
-
-    request_id = str(uuid.uuid4())
-    results_generator = engine.engine.generate(
-        prompt=token_inputs,
-        sampling_params=sampling_params,
-        request_id=request_id,
-        interventions=None,
-        is_feature_decode=True,  # This enables feature extraction
-    )
-
-    # Get the output with features
-    final_output = None
-    async for request_output in results_generator:
-        final_output = request_output
-
-    # Extract feature activations from the output
-    # The activations are in the feature_tensor field on RequestOutput
-    # feature_tensor shape: [num_tokens, num_latents]
-    features = final_output.feature_tensor.cpu()
-    
-    # Max-pool across all token positions
-    # For each latent, take the maximum activation across all positions
-    # This captures latents that fire at ANY point in the sequence
-    max_activations = features.max(dim=0)[0]  # [num_latents]
+    # vllm-lens backend: teacher-forced SAE readout at the feature layer, max-pooled over all token positions
+    # (captures latents that fire at ANY point in the sequence)
+    prompt_token_ids = engine.tokenizer.apply_chat_template(convo, tokenize=True, return_dict=False)
+    max_activations = await engine.feature_activations(prompt_token_ids, reduce="max")  # [num_latents]
     
     return max_activations
 
