@@ -22,7 +22,7 @@ load_dotenv()
 class ConcretenessGrader:
     """Grades feature labels for concreteness on-demand with persistent caching."""
 
-    def __init__(self, model: str = "claude-sonnet-4-5-20250929", cache_dir: Path = None):
+    def __init__(self, model: str = "claude-haiku-5-5", cache_dir: Path = None):  # [aicraft patch] sonnet-4-5 retired on Anthropic API
         self.client = AsyncAnthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
         self.model = model
 
@@ -105,16 +105,19 @@ Here are the labels to assess:
 {labels_json}"""
 
         try:
-            response = await self.client.messages.create(
-                model=self.model,
-                max_tokens=10000,
-                system="You are an AI that analyzes feature labels for concreteness and domain specificity. You MUST respond only with valid JSON.",
-                messages=[
-                    {"role": "user", "content": prompt}
-                ],
-            )
-
-            content = response.content[0].text
+            # [aicraft patch] Anthropic credits exhausted -> OpenRouter (same Haiku 5.5 model)
+            import httpx as _hx
+            async with _hx.AsyncClient(timeout=300) as _c:
+                for _att in range(6):
+                    _r = await _c.post("https://openrouter.ai/api/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {os.getenv('OPENROUTER_API_KEY')}"},
+                        json={"model": "anthropic/claude-haiku-5.5", "max_tokens": 10000, "messages": [
+                            {"role": "system", "content": "You are an AI that analyzes feature labels for concreteness and domain specificity. You MUST respond only with valid JSON."},
+                            {"role": "user", "content": prompt}]})
+                    if _r.status_code == 200: break
+                    await asyncio.sleep(2 ** _att)
+                _r.raise_for_status()
+            content = _r.json()["choices"][0]["message"]["content"]
 
             # Strip any markdown formatting
             content = content.strip("`").strip()
@@ -136,11 +139,11 @@ Here are the labels to assess:
 
         except json.JSONDecodeError as e:
             print(f"Failed to parse JSON response: {e}")
-            return {label: 0.0 for label in labels}
+            return {}  # [aicraft patch] don't cache failures as 0.0
 
         except Exception as e:
             print(f"Error grading labels: {e}")
-            return {label: 0.0 for label in labels}
+            return {}  # [aicraft patch] don't cache failures as 0.0
 
     async def grade_labels_batch(self, labels: List[str], batch_size: int = 50) -> Dict[str, float]:
         """Grade labels in batches using async API calls.

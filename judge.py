@@ -211,17 +211,33 @@ class OpenRouterClient:
                 "X-Title": "ESR Experiment",
             }
 
-            resp = await client.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                json=payload,
-                headers=headers,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-
-            if "choices" not in data or not data["choices"]:
-                raise ValueError(f"No choices in response: {data}")
-
+            payload["usage"] = {"include": True}
+            import random as _r, time as _t, json as _j
+            for _att in range(8):
+                try:
+                    resp = await client.post(
+                        "https://openrouter.ai/api/v1/chat/completions",
+                        json=payload,
+                        headers=headers,
+                    )
+                    if resp.status_code == 429 or resp.status_code >= 500:
+                        raise RuntimeError(f"HTTP {resp.status_code}")
+                    resp.raise_for_status()
+                    data = resp.json()
+                    if "choices" not in data or not data["choices"]:
+                        raise ValueError(f"No choices in response: {data}")
+                    break
+                except Exception:
+                    if _att == 7: raise
+                    await asyncio.sleep(min(60, 2 ** _att + _r.random() * 3))
+            # [aicraft patch] cost ledger
+            try:
+                u = data.get("usage", {})
+                with open(os.environ.get("COST_LEDGER", "/workspace/aicraft-scs/logs/cost_ledger.jsonl"), "a") as _f:
+                    _f.write(_j.dumps({"t": _t.time(), "tag": os.environ.get("JUDGE_TAG", "judge"), "model": self.model_id,
+                                       "cost": u.get("cost", 0), "in": u.get("prompt_tokens"), "out": u.get("completion_tokens")}) + "\n")
+            except Exception:
+                pass
             return data["choices"][0]["message"]["content"]
 
 
