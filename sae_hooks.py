@@ -77,3 +77,35 @@ def readout(ctx, h, sae_path, features=None, reduce=None):
     else:
         ctx.saved["acts"] = acts.cpu() if "acts" not in ctx.saved else torch.cat([ctx.saved["acts"], acts.cpu()])
     return None
+
+
+def fast_request_lookup(worker=None):
+    """Worker-side patch for vllm-lens's per-request config lookup (call via collective_rpc).
+
+    vllm-lens hooks every decoder layer (pre and post) and, in each call, matches every scheduled request against
+    every stored steering/hook entry by string prefix: O(requests x entries) per layer per step. With ~1,500
+    concurrent steered requests that kept EngineCore at 100% CPU and the GPU ~8% busy. Async-path internal ids are
+    "<external id>-<suffix>", and the harness's external ids are uuid4 strings, so one dict lookup on the id minus
+    its last "-" segment finds the same entry. The offline-path sentinel (_steering_id/_hook_id) is kept.
+    """
+    import vllm_lens._worker_ext as W
+
+    def find_steering(extension, internal_req_id, extra_args):
+        data = extension._steering_data
+        out = list(data.get(internal_req_id.rsplit("-", 1)[0], ()))
+        sid = extra_args.get("_steering_id") if extra_args else None
+        if sid and sid in data:
+            out.extend(data[sid])
+        return out
+
+    def find_hooks_no_persistent(extension, internal_req_id, extra_args):
+        data = extension._hook_data
+        out = list(data.get(internal_req_id.rsplit("-", 1)[0], ()))
+        hid = extra_args.get("_hook_id") if extra_args else None
+        if hid and hid in data:
+            out.extend(data[hid])
+        return out
+
+    W._find_steering_configs = find_steering
+    W._find_hook_configs_no_persistent = find_hooks_no_persistent
+    return "patched"

@@ -125,6 +125,7 @@ class VLLMSteeringEngine:
         """Start the engine, load the tokenizer and the SAE decoder (CPU, fp32) used to build steering vectors."""
         # Worker processes import sae_hooks by module path.
         os.environ["PYTHONPATH"] = HERE + os.pathsep + os.environ.get("PYTHONPATH", "")
+        os.environ.setdefault("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")  # collective_rpc with a function
         if HERE not in sys.path:
             sys.path.insert(0, HERE)
         self.sae_path = resolve_sae_path(self.model_config)
@@ -145,6 +146,11 @@ class VLLMSteeringEngine:
             engine_args["quantization"] = self.model_config["quantization"]
         self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(**engine_args))
         self.tokenizer = self.engine.get_tokenizer()  # synchronous in vLLM 0.30
+        if os.environ.get("ESR_LENS_FAST_LOOKUP", "1") == "1":
+            try:
+                print("vllm-lens request lookup:", await self.engine.collective_rpc(sae_hooks.fast_request_lookup))
+            except Exception as e:  # slower but correct without it; the self-test still checks steering
+                print("vllm-lens fast lookup patch failed:", repr(e)[:300])
         await self.self_test()
 
     async def self_test(self):
