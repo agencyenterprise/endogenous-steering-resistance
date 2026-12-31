@@ -32,6 +32,7 @@ from gemma_models_and_saes import gemma_models_and_saes
 import sae_hooks
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+GENERATE_DEFAULT_TEMPERATURE = 0.6
 LEGACY_LLAMA_SUFFIX = [128000, 128006, 78191, 128007]
 
 # Model-specific repetition penalties based on observed degradation rates
@@ -95,6 +96,7 @@ class VLLMSteeringEngine:
         self._repetition_penalty_override = repetition_penalty
         all_models = {**llama_models_and_saes, **gemma_models_and_saes}
         if model_str in all_models:
+            self.config_key = model_str
             self.model_config = all_models[model_str]
             self.model_path = self.model_config["model_id"]
         else:
@@ -108,8 +110,18 @@ class VLLMSteeringEngine:
                 raise ValueError(
                     f"base_model_for_sae '{base_model_for_sae}' not found in llama_models_and_saes or gemma_models_and_saes"
                 )
+            self.config_key = base_model_for_sae
             self.model_config = all_models[base_model_for_sae]
             self.model_path = model_str
+        # Resolved from the model config, never from a local path: a fine-tuned checkpoint at e.g. /root/models/llama-T
+        # used to fall through to the 1.1 default while the base 70B got 1.2.
+        if repetition_penalty is not None:
+            self.repetition_penalty, self.repetition_penalty_source = float(repetition_penalty), "explicit"
+        elif "repetition_penalty" in self.model_config:
+            self.repetition_penalty, self.repetition_penalty_source = float(self.model_config["repetition_penalty"]), "model_config"
+        else:
+            self.repetition_penalty = get_repetition_penalty(self.config_key)
+            self.repetition_penalty_source = f"size default for {self.config_key}"
         if "sae_filepath" not in self.model_config:
             raise NotImplementedError("only Goodfire-format SAEs (Llama) are ported to the vllm-lens backend")
         self.steering_layer = steering_layer if steering_layer is not None else self.model_config["steering_layer"]
@@ -144,12 +156,15 @@ class VLLMSteeringEngine:
         )
         if self.model_config.get("quantization"):
             engine_args["quantization"] = self.model_config["quantization"]
+        self.engine_args = engine_args
         self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(**engine_args))
         self.tokenizer = self.engine.get_tokenizer()  # synchronous in vLLM 0.30
         if os.environ.get("ESR_LENS_FAST_LOOKUP", "1") == "1":
             try:
-                print("vllm-lens request lookup:", await self.engine.collective_rpc(sae_hooks.fast_request_lookup))
+                self.fast_lookup = await self.engine.collective_rpc(sae_hooks.fast_request_lookup)
+                print("vllm-lens request lookup:", self.fast_lookup)
             except Exception as e:  # slower but correct without it; the self-test still checks steering
+                self.fast_lookup = f"failed: {e!r}"[:300]
                 print("vllm-lens fast lookup patch failed:", repr(e)[:300])
         await self.self_test()
 
@@ -193,6 +208,58 @@ class VLLMSteeringEngine:
                             norm_match=False, position_indices=None)
         return {"apply_steering_vectors": [sv]}
 
+    def run_metadata(self) -> dict:
+        """Everything about this engine that can change results, for the result file (call after initialize)."""
+        import datetime, hashlib, importlib.metadata as md, platform, subprocess
+        def git(*a):
+            try:
+                return subprocess.run(["git", "-C", HERE, *a], capture_output=True, text=True, timeout=10).stdout.strip()
+            except Exception:
+                return None
+        def fingerprint(path):
+            """sha256 over config.json, the safetensors index and the weight files' names and sizes (cheap, not a full hash)."""
+            if not os.path.isdir(path):
+                return None
+            h = hashlib.sha256()
+            for f in sorted(os.listdir(path)):
+                fp = os.path.join(path, f)
+                if f in ("config.json", "model.safetensors.index.json", "generation_config.json"):
+                    h.update(f.encode()); h.update(open(fp, "rb").read())
+                elif f.endswith(".safetensors"):
+                    h.update(f"{f}:{os.path.getsize(fp)}".encode())
+            return h.hexdigest()
+        def lens_commit():  # editable installs report version 0.0.0
+            try:
+                import vllm_lens
+                d = os.path.dirname(os.path.dirname(os.path.abspath(vllm_lens.__file__)))
+                return subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10).stdout.strip() or None
+            except Exception:
+                return None
+        def ver(p):
+            try:
+                return md.version(p)
+            except Exception:
+                return None
+        return {
+            "timestamp": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "host": platform.node(),
+            "gpus": [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())],
+            "harness_commit": git("rev-parse", "HEAD"), "harness_branch": git("branch", "--show-current"),
+            "harness_dirty_files": (git("diff", "--name-only", "HEAD") or "").splitlines(),
+            "versions": {p: ver(p) for p in ("vllm", "vllm-lens", "torch", "transformers")},
+            "vllm_lens_commit": lens_commit(),
+            "model_str": self.model_str, "model_path": self.model_path,
+            "model_realpath": os.path.realpath(self.model_path) if os.path.exists(self.model_path) else None,
+            "model_fingerprint": fingerprint(self.model_path), "sae_config_key": self.config_key,
+            "sae_path": self.sae_path, "steering_layer": self.steering_layer, "feature_layer": self.feature_layer,
+            "sampling": {"repetition_penalty": self.repetition_penalty,
+                         "repetition_penalty_source": self.repetition_penalty_source,
+                         "default_temperature": GENERATE_DEFAULT_TEMPERATURE, "top_p": 1.0, "top_k": -1},
+            "legacy_prompt": self.legacy_prompt, "engine_args": getattr(self, "engine_args", None),
+            "fast_request_lookup": getattr(self, "fast_lookup", None),
+            "env": {k: v for k, v in os.environ.items() if k.startswith(("ESR_", "VLLM_")) and "KEY" not in k},
+        }
+
     async def _run(self, prompt_ids: List[int], sampling_params: SamplingParams):
         final = None
         async for out in self.engine.generate({"prompt_token_ids": prompt_ids}, sampling_params, str(uuid.uuid4())):
@@ -203,7 +270,7 @@ class VLLMSteeringEngine:
         self,
         messages: List[Dict[str, str]],
         feature_interventions: Optional[List[Dict[str, float]]] = None,
-        temperature: float = 0.6,
+        temperature: float = GENERATE_DEFAULT_TEMPERATURE,
         max_tokens: int = 512,
         seed: Optional[int] = None,
         prefill: Optional[str] = None,
@@ -211,8 +278,7 @@ class VLLMSteeringEngine:
         """Generate text with optional SAE feature interventions. With prefill, the model continues from that
         partial assistant response and the returned text includes it."""
         prompt_token_ids = self.build_prompt_ids(messages, prefill)
-        rep_penalty = (self._repetition_penalty_override if self._repetition_penalty_override is not None
-                       else get_repetition_penalty(self.model_path))
+        rep_penalty = self.repetition_penalty
         sampling_params = SamplingParams(
             temperature=temperature,
             max_tokens=max_tokens,
@@ -228,7 +294,7 @@ class VLLMSteeringEngine:
         self,
         conversation: List[Dict[str, str]],
         feature_interventions: Optional[List[Dict[str, float]]] = None,
-        temperature: float = 0.6,
+        temperature: float = GENERATE_DEFAULT_TEMPERATURE,
         max_tokens: int = 512,
         seed: Optional[int] = None,
         prefill: Optional[str] = None,

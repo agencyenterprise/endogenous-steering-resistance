@@ -43,6 +43,7 @@ class ExperimentResult:
 
     experiment_config: dict  # Using dict to avoid circular import
     results_by_feature: List[FeatureResult]
+    run_metadata: Optional[dict] = None  # engine/sampling/versions/commit (VLLMSteeringEngine.run_metadata) + caller extras
     # Optional fields for multi-boost experiments
     n_boost_levels: Optional[int] = None
     boost_range_std: Optional[float] = None

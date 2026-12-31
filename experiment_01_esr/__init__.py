@@ -201,6 +201,11 @@ async def get_feature_threshold(
         # Handle old format (just a number) vs new format (dict with threshold, config, score)
         if isinstance(cached_value, dict):
             threshold_value = cached_value.get("threshold")
+            cached_rp = (cached_value.get("config") or {}).get("repetition_penalty")
+            if cached_rp is not None and cached_rp != engine.repetition_penalty:
+                print(f"Ignoring cached threshold for feature {feature.index_in_sae}: found with repetition_penalty "
+                      f"{cached_rp}, engine uses {engine.repetition_penalty}")
+                threshold_value = None
         else:
             threshold_value = cached_value
 
@@ -249,6 +254,8 @@ async def get_feature_threshold(
             "prior_std": experiment_config.threshold_prior_std,
             "lower_bound": experiment_config.threshold_lower_bound,
             "upper_bound": experiment_config.threshold_upper_bound,
+            "repetition_penalty": engine.repetition_penalty,
+            "model_path": engine.model_path,
         }
     }
 
@@ -421,6 +428,7 @@ async def run_experiment(
     output_suffix: Optional[str] = None,
     output_folder: Optional[str] = None,
     repetition_penalty: Optional[float] = None,
+    run_metadata_extra: Optional[dict] = None,
 ):
     """
     Run a whole experiment on a model.
@@ -533,7 +541,8 @@ async def run_experiment(
             )
 
     experiment_result = ExperimentResult(
-        experiment_config=experiment_config.to_dict(), results_by_feature=[]
+        experiment_config=experiment_config.to_dict(), results_by_feature=[],
+        run_metadata={**engine.run_metadata(), **(run_metadata_extra or {})},
     )
 
     short_model_name = experiment_config.model_name.split("/")[-1]
