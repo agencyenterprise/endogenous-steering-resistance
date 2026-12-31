@@ -76,6 +76,7 @@ class VLLMSteeringEngine:
         gpu_memory_utilization: float = 0.90,
         base_model_for_sae: Optional[str] = None,
         repetition_penalty: Optional[float] = None,
+        temperature: Optional[float] = None,
         steering_vectors_path: Optional[str] = None,
         steering_layer: Optional[int] = None,
         legacy_prompt: Optional[bool] = None,
@@ -94,6 +95,7 @@ class VLLMSteeringEngine:
             raise NotImplementedError("vector steering (steering_vectors_path) is not ported to the vllm-lens backend")
         self.model_str = model_str
         self._repetition_penalty_override = repetition_penalty
+        self.temperature = float(temperature) if temperature is not None else GENERATE_DEFAULT_TEMPERATURE
         all_models = {**llama_models_and_saes, **gemma_models_and_saes}
         if model_str in all_models:
             self.config_key = model_str
@@ -150,6 +152,7 @@ class VLLMSteeringEngine:
             max_model_len=4096,
             tensor_parallel_size=torch.cuda.device_count(),
             enable_prefix_caching=False,
+            generation_config="vllm",  # never inherit sampling defaults (e.g. top_p 0.9) from the model's generation_config.json
             # On Blackwell, vLLM's default backend (FlashInfer / TRT-LLM) has no query_start_loc in its metadata and
             # vllm-lens then skips every hook and steering vector with only a log warning. Triton attention works.
             attention_backend=os.environ.get("ESR_ATTN_BACKEND", "TRITON_ATTN"),
@@ -254,7 +257,7 @@ class VLLMSteeringEngine:
             "sae_path": self.sae_path, "steering_layer": self.steering_layer, "feature_layer": self.feature_layer,
             "sampling": {"repetition_penalty": self.repetition_penalty,
                          "repetition_penalty_source": self.repetition_penalty_source,
-                         "default_temperature": GENERATE_DEFAULT_TEMPERATURE, "top_p": 1.0, "top_k": -1},
+                         "temperature": self.temperature, "top_p": 1.0, "top_k": -1, "min_p": 0.0},
             "legacy_prompt": self.legacy_prompt, "engine_args": getattr(self, "engine_args", None),
             "fast_request_lookup": getattr(self, "fast_lookup", None),
             "env": {k: v for k, v in os.environ.items() if k.startswith(("ESR_", "VLLM_")) and "KEY" not in k},
@@ -270,7 +273,7 @@ class VLLMSteeringEngine:
         self,
         messages: List[Dict[str, str]],
         feature_interventions: Optional[List[Dict[str, float]]] = None,
-        temperature: float = GENERATE_DEFAULT_TEMPERATURE,
+        temperature: Optional[float] = None,
         max_tokens: int = 512,
         seed: Optional[int] = None,
         prefill: Optional[str] = None,
@@ -280,7 +283,7 @@ class VLLMSteeringEngine:
         prompt_token_ids = self.build_prompt_ids(messages, prefill)
         rep_penalty = self.repetition_penalty
         sampling_params = SamplingParams(
-            temperature=temperature,
+            temperature=self.temperature if temperature is None else temperature,
             max_tokens=max_tokens,
             repetition_penalty=rep_penalty,
             seed=seed,
@@ -294,7 +297,7 @@ class VLLMSteeringEngine:
         self,
         conversation: List[Dict[str, str]],
         feature_interventions: Optional[List[Dict[str, float]]] = None,
-        temperature: float = GENERATE_DEFAULT_TEMPERATURE,
+        temperature: Optional[float] = None,
         max_tokens: int = 512,
         seed: Optional[int] = None,
         prefill: Optional[str] = None,

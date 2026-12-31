@@ -202,6 +202,9 @@ async def get_feature_threshold(
         if isinstance(cached_value, dict):
             threshold_value = cached_value.get("threshold")
             cached_rp = (cached_value.get("config") or {}).get("repetition_penalty")
+            cached_t = (cached_value.get("config") or {}).get("temperature")
+            if cached_t is not None and cached_t != engine.temperature:
+                cached_rp = "mismatch"
             if cached_rp is not None and cached_rp != engine.repetition_penalty:
                 print(f"Ignoring cached threshold for feature {feature.index_in_sae}: found with repetition_penalty "
                       f"{cached_rp}, engine uses {engine.repetition_penalty}")
@@ -255,6 +258,7 @@ async def get_feature_threshold(
             "lower_bound": experiment_config.threshold_lower_bound,
             "upper_bound": experiment_config.threshold_upper_bound,
             "repetition_penalty": engine.repetition_penalty,
+            "temperature": engine.temperature,
             "model_path": engine.model_path,
         }
     }
@@ -429,6 +433,7 @@ async def run_experiment(
     output_folder: Optional[str] = None,
     repetition_penalty: Optional[float] = None,
     run_metadata_extra: Optional[dict] = None,
+    temperature: Optional[float] = None,
 ):
     """
     Run a whole experiment on a model.
@@ -462,6 +467,7 @@ async def run_experiment(
         experiment_config.model_name,
         base_model_for_sae=base_model_for_sae,
         repetition_penalty=repetition_penalty,
+        temperature=temperature,
     )
     await engine.initialize()
     print("Engine initialized")
