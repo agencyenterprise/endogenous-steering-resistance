@@ -157,8 +157,10 @@ class VLLMSteeringEngine:
             # vllm-lens then skips every hook and steering vector with only a log warning. Triton attention works.
             attention_backend=os.environ.get("ESR_ATTN_BACKEND", "TRITON_ATTN"),
         )
-        if self.model_config.get("quantization"):
-            engine_args["quantization"] = self.model_config["quantization"]
+        # ESR_QUANTIZATION overrides the model config's quantization ("none" = unquantized bf16; e.g. fp8 fidelity checks).
+        quant = os.environ.get("ESR_QUANTIZATION", self.model_config.get("quantization") or "none")
+        if quant != "none":
+            engine_args["quantization"] = quant
         self.engine_args = engine_args
         self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(**engine_args))
         self.tokenizer = self.engine.get_tokenizer()  # synchronous in vLLM 0.30
